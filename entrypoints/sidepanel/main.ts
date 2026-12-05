@@ -13,6 +13,9 @@ const logEl = document.getElementById("log")!;
 const linksEl = document.getElementById("links")!;
 const statusEl = document.getElementById("byok-status")!;
 const repoEl = document.getElementById("repo") as HTMLInputElement;
+const repoGithubLink = document.getElementById(
+  "repo-github-link",
+) as HTMLAnchorElement;
 const tokenEl = document.getElementById("token") as HTMLInputElement;
 const btnSync = document.getElementById("btn-sync") as HTMLButtonElement;
 const btnFull = document.getElementById("btn-full") as HTMLButtonElement;
@@ -236,12 +239,32 @@ async function onClearLog() {
   showToast("已清空日志与链接", "ok");
 }
 
+function parseOwnerRepo(raw: string) {
+  const value = String(raw || "").trim();
+  if (!/^[^/\s]+\/[^/\s]+$/.test(value)) return "";
+  return value;
+}
+
+function refreshRepoGithubLink() {
+  const repo = parseOwnerRepo(repoEl.value);
+  if (!repo) {
+    repoGithubLink.hidden = true;
+    repoGithubLink.removeAttribute("href");
+    return;
+  }
+  repoGithubLink.hidden = false;
+  repoGithubLink.href = `https://github.com/${repo}`;
+  repoGithubLink.title = `打开 ${repo}`;
+  repoGithubLink.setAttribute("aria-label", `在 GitHub 打开 ${repo}`);
+}
+
 async function hydrateByok() {
   const localRepo = localStorage.getItem(REPO_KEY) || "";
   const localToken = localStorage.getItem(TOKEN_KEY) || "";
   const { repo, token } = await readByok();
   repoEl.value = repo || localRepo;
   tokenEl.value = token || localToken;
+  refreshRepoGithubLink();
   if (repo && token) {
     statusEl.textContent = `已保存：${repo} / ${maskToken(token)}`;
     statusEl.className = "status ok";
@@ -261,6 +284,7 @@ async function onSave() {
     });
     statusEl.textContent = `已保存：${saved.repo} / ${maskToken(saved.token)}`;
     statusEl.className = "status ok";
+    refreshRepoGithubLink();
     appendLog("GitHub 配置已写入插件 localStorage");
     showToast("GitHub 配置已保存", "ok");
   } catch (err) {
@@ -284,6 +308,7 @@ async function onClear() {
   await clearByok();
   repoEl.value = "";
   tokenEl.value = "";
+  refreshRepoGithubLink();
   statusEl.textContent = "未设置";
   statusEl.className = "status";
   appendLog("已清除 BYOK");
@@ -386,6 +411,8 @@ tabSettings.addEventListener("click", () => showView("settings"));
 btnSave.addEventListener("click", onSave);
 btnClear.addEventListener("click", onClear);
 btnClearLog.addEventListener("click", onClearLog);
+repoEl.addEventListener("input", refreshRepoGithubLink);
+repoEl.addEventListener("change", refreshRepoGithubLink);
 btnSync.addEventListener("click", async () => {
   if (!(await confirmMpBeforeSync("incremental"))) return;
   onSync("incremental");

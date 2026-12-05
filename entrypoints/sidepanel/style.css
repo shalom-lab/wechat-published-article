@@ -118,6 +118,39 @@ label {
   color: var(--muted);
 }
 
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 18px;
+}
+
+.repo-github-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  color: #24292f;
+  background: #eef2f0;
+  border: 1px solid #d0d7de;
+  text-decoration: none;
+  transition: background 120ms ease, color 120ms ease, transform 120ms ease;
+}
+
+.repo-github-link:hover {
+  color: #fff;
+  background: #24292f;
+  border-color: #24292f;
+  transform: translateY(-1px);
+}
+
+.repo-github-link[hidden] {
+  display: none !important;
+}
+
 input {
   display: block;
   width: 100%;
