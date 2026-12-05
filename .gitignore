@@ -7,3 +7,5 @@ node_modules/
 dist/
 .idea/
 .vscode/
+logo-grid.png
+logo-grid-v*.png
