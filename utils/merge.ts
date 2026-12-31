@@ -3,7 +3,7 @@ import {
   type AccountInfo,
   type ArticleRow,
   type ScrapeResult,
-} from "./scrape";
+} from "./scrape.ts";
 
 export type Catalog = {
   updated_at: string;
@@ -27,6 +27,15 @@ export type Catalog = {
   articles: ArticleRow[];
 };
 
+// 字段均为标量。浏览器传回的属性顺序可能和 JSON 不同。
+export function sameFields(a: object | null, b: object | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length &&
+    keys.every(key => Object.hasOwn(b, key) && Reflect.get(a, key) === Reflect.get(b, key));
+}
+
 export function assertSameAccount(
   existing: Catalog | null | undefined,
   account: AccountInfo,
@@ -46,8 +55,8 @@ export function assertSameAccount(
       `防串台：目录 alias=${prev.alias}，当前 alias=${account.alias}。已停止。`,
     );
   }
-  if (prev.nickname && prev.nickname !== account.nickname) {
-    // 同 ID 改名：允许，但打日志由上层处理；这里不阻断
+  if (prev.raw_id && account.raw_id && prev.raw_id !== account.raw_id) {
+    throw new Error("防串台：公众号原始 ID 与仓库不一致，已停止同步。");
   }
 }
 
@@ -64,13 +73,12 @@ export function mergeCatalog(
   const prevArticles = Array.isArray(existing?.articles) ? existing!.articles : [];
   const map = new Map<string, ArticleRow>();
   for (const a of prevArticles) {
-    const row = { ...a };
-    delete row._key;
-    map.set(articleKey(row), row);
+    map.set(articleKey(a), a);
   }
 
   let added = 0;
   let updated = 0;
+  let moved = false;
   for (const raw of scraped.articles) {
     const row = { ...raw };
     const key = row._key || articleKey(row);
@@ -80,7 +88,7 @@ export function mergeCatalog(
       added += 1;
     } else {
       const old = map.get(key)!;
-      map.set(key, {
+      const merged = {
         ...old,
         ...row,
         title: row.title || old.title,
@@ -95,9 +103,26 @@ export function mergeCatalog(
           row.item_show_type != null ? row.item_show_type : old.item_show_type ?? null,
         content_type_label:
           row.content_type_label || old.content_type_label || "",
-      });
-      updated += 1;
+      };
+      if (!sameFields(old, merged)) {
+        map.set(key, merged);
+        // 新文章会把整页旧文章推到后面。仍保存位置，但不把位移算成内容修改。
+        const { group_index, position, ...fields } = merged;
+        const { group_index: oldGroup, position: oldPosition, ...oldFields } = old;
+        if (group_index !== oldGroup || position !== oldPosition) moved = true;
+        if (!sameFields(oldFields, fields)) updated += 1;
+      }
     }
+  }
+
+  if (existing && !added && !updated && !moved && map.size === prevArticles.length &&
+      existing.article_count === prevArticles.length &&
+      existing.account.alias === account.alias && existing.account.nickname === account.nickname &&
+      (!account.raw_id || existing.account.raw_id === account.raw_id) &&
+      (!scraped.meta || sameFields(existing.meta, scraped.meta)) &&
+      existing.short_url_count === prevArticles.filter(a => a.urlKind === "short").length &&
+      existing.deleted_count === prevArticles.filter(a => a.is_deleted).length) {
+    return { catalog: existing, added, updated };
   }
 
   const articles = [...map.values()].sort((a, b) => {
@@ -114,7 +139,7 @@ export function mergeCatalog(
       id: account.id,
       alias: account.alias,
       nickname: account.nickname,
-      raw_id: account.raw_id,
+      raw_id: account.raw_id ?? existing?.account.raw_id ?? null,
     },
     meta: scraped.meta || existing?.meta || null,
     scrape: {

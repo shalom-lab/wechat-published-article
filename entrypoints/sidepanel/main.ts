@@ -1,435 +1,333 @@
 import "./style.css";
-import {
-  REPO_KEY,
-  TOKEN_KEY,
-  clearByok,
-  maskToken,
-  readByok,
-  saveByok,
-} from "../../utils/byok";
-import type { SyncSummary } from "../../utils/sync";
+import { clearByok, readByok, saveByok, validRepo } from "../../utils/byok";
+import { detectAccount, findMpTab, type SyncSummary } from "../../utils/sync";
+import { RECORD_KEY, type Mode, type SyncRecord } from "../../utils/sync-record";
 
-const logEl = document.getElementById("log")!;
-const linksEl = document.getElementById("links")!;
-const statusEl = document.getElementById("byok-status")!;
-const repoEl = document.getElementById("repo") as HTMLInputElement;
-const repoGithubLink = document.getElementById(
-  "repo-github-link",
-) as HTMLAnchorElement;
-const tokenEl = document.getElementById("token") as HTMLInputElement;
-const btnSync = document.getElementById("btn-sync") as HTMLButtonElement;
-const btnFull = document.getElementById("btn-full") as HTMLButtonElement;
-const btnClearLog = document.getElementById("btn-clear-log") as HTMLButtonElement;
-const btnSave = document.getElementById("btn-save") as HTMLButtonElement;
-const btnClear = document.getElementById("btn-clear") as HTMLButtonElement;
-const viewSync = document.getElementById("view-sync")!;
-const viewSettings = document.getElementById("view-settings")!;
-const tabSync = document.getElementById("tab-sync") as HTMLButtonElement;
-const tabSettings = document.getElementById("tab-settings") as HTMLButtonElement;
-const dialogRoot = document.getElementById("dialog-root")!;
-const dialogTitle = document.getElementById("dialog-title")!;
-const dialogBody = document.getElementById("dialog-body")!;
-const dialogOk = document.getElementById("dialog-ok") as HTMLButtonElement;
-const dialogCancel = document.getElementById("dialog-cancel") as HTMLButtonElement;
-const toastEl = document.getElementById("toast")!;
-const mpStatusEl = document.getElementById("mp-status")!;
+const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const btn = (id: string) => el<HTMLButtonElement>(id);
+const repo = el<HTMLInputElement>("repo");
+const token = el<HTMLInputElement>("token");
+const historyPanel = el<HTMLDetailsElement>("history");
+const dialog = el<HTMLDialogElement>("dialog-root");
+const sync = btn("btn-sync");
+const full = btn("btn-full");
+const log = el("log");
+const status = el("mp-status");
 
-const MP_ORIGIN = "https://mp.weixin.qq.com";
-const LOG_KEY = "wpa-last-log";
-const SUMMARY_KEY = "wpa-last-summary";
+let savedRepo = "";
+let savedToken = "";
+let account: { id: string; nickname: string } | undefined;
+let hasTab = false;
+let busy = false;
+let saving = false;
+let record: SyncRecord | undefined;
+let revision = 0;
+let lookup = 0;
+let lastTab = "";
 
-let toastTimer: number | undefined;
-let dialogResolver: ((ok: boolean) => void) | null = null;
-let lastSummary: SyncSummary | null = null;
-let syncUiOwned = false;
+const queue: string[] = [];
+function toast(message: string) {
+  queue.push(message);
+  if (queue.length > 1) return;
+  function next() {
+    el("toast").hidden = !queue.length;
+    if (!queue.length) return;
+    el("toast").querySelector("span")!.textContent = queue[0]!;
+    window.setTimeout(() => { queue.shift(); next(); }, 2300);
+  }
+  next();
+}
 
-function persistSession() {
-  localStorage.setItem(LOG_KEY, logEl.textContent || "");
-  if (lastSummary) {
-    localStorage.setItem(SUMMARY_KEY, JSON.stringify(lastSummary));
-  } else {
-    localStorage.removeItem(SUMMARY_KEY);
+function confirmAction(title: string, body: string, action: string, danger = false) {
+  el("dialog-title").textContent = title;
+  el("dialog-body").textContent = body;
+  btn("dialog-ok").textContent = action;
+  btn("dialog-ok").classList.toggle("danger", danger);
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise<boolean>(resolve => {
+    dialog.onclose = () => resolve(dialog.returnValue === "yes");
+  });
+}
+dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
+
+function link(id: string, href?: string, title = "") {
+  const a = el<HTMLAnchorElement>(id);
+  a.hidden = !href?.startsWith("https://github.com/");
+  if (a.hidden) a.removeAttribute("href");
+  else a.href = href!;
+  a.title = title;
+}
+
+function repoLink(id: string, value: string) {
+  link(id, validRepo(value) ? "https://github.com/" + value : "", "打开 " + value);
+}
+
+function showResult(summary: SyncSummary, time?: number) {
+  const { total, added, updated, urls } = summary;
+  el("total").textContent = total.toLocaleString();
+  el("added").textContent = added ? "+" + added.toLocaleString() : "0";
+  el("updated").textContent = updated.toLocaleString();
+  el("result").textContent = busy ? "同步中" : summary.committed === false ? "已是最新" : "同步成功";
+  const date = time ? new Date(time) : undefined;
+  const label = summary.mode === "full" ? "全量刷新" : "增量同步";
+  el("sync-time").textContent = date
+    ? "上次同步 " + date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+    : "上次" + label;
+  el("sync-time").title = label + (date ? " · " + date.toLocaleString() : "");
+  link("directory", urls.accountDir, "accounts/" + summary.account.id + "/");
+  link("catalog", urls.catalogJson);
+  link("csv", urls.catalogCsv);
+  link("meta", urls.metaJson);
+}
+
+function render() {
+  const summary = record?.summary;
+  const sameRepo = summary && summary.repo === savedRepo;
+  const visible = sameRepo && (!account || account.id === summary.account.id);
+  const shown = account ?? (visible ? summary.account : undefined);
+  const ready = !!savedRepo && hasTab;
+  status.classList.toggle("ok", !!account);
+  status.textContent = account ? "公众号已连接" : visible ? "上次同步的公众号"
+    : hasTab ? "后台已打开" : "后台未打开";
+  const name = el("account-name");
+  name.textContent = shown?.nickname || (ready ? "准备同步" : "同步公众号文章");
+  name.title = name.textContent;
+  const id = el("account-id");
+  id.textContent = shown?.id || (ready ? "同步时核对公众号身份" : "将发表记录保存至 GitHub");
+  id.title = id.textContent;
+  el("metrics").hidden = !visible;
+  el("links").hidden = !visible;
+  if (visible) showResult(summary, record?.finishedAt);
+
+  el("setup").hidden = ready || busy;
+  el("actions").hidden = !ready && !busy;
+  for (const [key, done, text] of [
+    ["connect", !!savedRepo, "已连接"],
+    ["open-mp", hasTab, account ? "已登录" : "已打开"],
+  ] as const) {
+    el(key).classList.toggle("done", done);
+    el(key).querySelector("span")!.textContent = done ? text : "";
+  }
+  sync.disabled = full.disabled = btn("btn-clear-log").disabled = busy;
+  btn("btn-save").disabled = btn("btn-clear").disabled = busy || saving;
+  sync.querySelector("span")!.textContent = busy ? (record?.mode === "full" ? "刷新中…" : "同步中…") : "增量同步";
+  el("shortcut").hidden = !ready || !shortcut;
+  historyPanel.hidden = !record?.log;
+  const progress = el("progress");
+  progress.hidden = !record?.error;
+  progress.classList.toggle("error", !!record?.error);
+  progress.textContent = record?.error ?? "";
+  el("log-state").textContent = busy ? "进行中" : record?.error ? "同步失败"
+    : record?.summary ? (record.mode === "full" ? "全量" : "增量") + " · " + record.summary.pages + " 页" : "";
+  el("log-state").classList.toggle("error", !!record?.error);
+  if (log.textContent !== (record?.log ?? "")) {
+    log.textContent = record?.log ?? "";
+    if (historyPanel.open) log.scrollTop = log.scrollHeight;
   }
 }
 
-function clearSessionUi(opts?: { persist?: boolean }) {
-  logEl.textContent = "";
-  linksEl.hidden = true;
-  linksEl.innerHTML = "";
-  lastSummary = null;
-  if (opts?.persist !== false) persistSession();
+// 切换标签时只在后台页面发生变化后读取一次账号。正式同步会再次校验身份。
+async function refreshAccount(force = false) {
+  const tab = await findMpTab().catch(() => null);
+  const key = tab?.id ? tab.id + ":" + tab.url : "";
+  if (!force && key === lastTab && hasTab === !!tab?.id) return;
+  const request = ++lookup;
+  lastTab = key;
+  hasTab = !!tab?.id;
+  account = undefined;
+  render();
+  if (!tab?.id || !savedRepo) return;
+  if (busy) { lastTab = ""; return; }
+  const info = await detectAccount(tab.id, 1).catch(() => null);
+  if (request !== lookup || busy) return;
+  if (info) account = { id: info.id, nickname: info.nickname };
+  render();
 }
 
-function beginNewSyncSession(mode: "incremental" | "full") {
-  clearSessionUi({ persist: true });
-  appendLog(mode === "full" ? "开始全量刷新…" : "开始增量同步…");
+let refreshTimer = 0;
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = window.setTimeout(() => {
+    if (!document.hidden) void refreshAccount();
+  }, 160);
+}
+browser.tabs.onActivated.addListener(scheduleRefresh);
+browser.tabs.onRemoved.addListener(scheduleRefresh);
+browser.tabs.onUpdated.addListener((_id, change, tab) => {
+  if ((change.url || change.status === "complete") && (tab.url?.startsWith("https://mp.weixin.qq.com/") || lastTab.startsWith(_id + ":"))) {
+    lastTab = "";
+    scheduleRefresh();
+  }
+});
+document.addEventListener("visibilitychange", scheduleRefresh);
+window.addEventListener("focus", scheduleRefresh);
+
+function displayRecord(next: SyncRecord | undefined, running: boolean) {
+  ++revision;
+  if (running && !busy) historyPanel.open = false;
+  busy = running;
+  record = running && next && record?.summary
+    ? { ...next, summary: record.summary, finishedAt: record.finishedAt }
+    : next;
+  if (next?.error) historyPanel.open = true;
+  render();
 }
 
-type MpContext = {
-  hasMp: boolean;
-  activeIsMp: boolean;
-  url: string;
+browser.runtime.onMessage.addListener(msg => {
+  const m = msg as { type?: string; record?: SyncRecord };
+  if (m?.type === "wpa:progress") displayRecord(m.record, true);
+  if (m?.type === "wpa:finished" && m.record) {
+    const { summary } = m.record;
+    if (summary) {
+      account = summary.account;
+      toast(summary.committed ? "同步完成 · 共 " + summary.total + " 篇" : "目录已是最新");
+    }
+    displayRecord(m.record, false);
+    void refreshAccount(!!m.record.error);
+  }
+});
+
+async function start(mode: Mode) {
+  if (busy || dialog.open) return;
+  const all = mode === "full";
+  const expectedAccount = account?.id;
+  const source = account ? "「" + account.nickname + "」" : "当前公众号";
+  const ok = await confirmAction(all ? "全量刷新？" : "增量同步？",
+    (all ? "重新检查" + source + "的全部发表记录，可能需要较长时间。" : "检查" + source + "的最新发表记录。") +
+    "\n保存到 " + savedRepo, all ? "开始刷新" : "开始同步");
+  if (!ok || busy) return;
+  sync.disabled = full.disabled = true;
+  try {
+    const before = revision;
+    const response = await browser.runtime.sendMessage({ type: "wpa:sync", mode, expectedAccount }) as SyncRecord;
+    if (!response) throw new Error("后台未响应，请重试");
+    if (revision === before || busy) displayRecord(response, false);
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    displayRecord({ mode, error, log: "同步失败：" + error }, false);
+  }
+}
+sync.onclick = () => start("incremental");
+full.onclick = () => start("full");
+
+btn("btn-clear-log").onclick = async () => {
+  if (!await confirmAction("清空同步记录？", "将清除本机的统计、日志和文件链接。GitHub 仓库中的文件会保留。", "清空", true) || busy) return;
+  await browser.storage.local.remove(RECORD_KEY);
+  displayRecord(undefined, false);
+  toast("已清空同步记录");
 };
 
-async function getMpContext(): Promise<MpContext> {
-  const [active] = await browser.tabs.query({
-    active: true,
-    currentWindow: true,
-  });
-  const activeUrl = String(active?.url || "");
-  const activeIsMp = activeUrl.startsWith(MP_ORIGIN);
-  if (activeIsMp) {
-    return { hasMp: true, activeIsMp: true, url: activeUrl };
-  }
-  const tabs = await browser.tabs.query({ url: [`${MP_ORIGIN}/*`] });
-  const first = tabs[0];
-  return {
-    hasMp: Boolean(first),
-    activeIsMp: false,
-    url: String(first?.url || ""),
-  };
+function mask(hidden: boolean) {
+  token.type = hidden ? "password" : "text";
+  btn("reveal").title = hidden ? "显示令牌" : "隐藏令牌";
+  btn("reveal").setAttribute("aria-label", btn("reveal").title);
+  btn("reveal").setAttribute("aria-pressed", String(!hidden));
 }
 
-async function refreshMpStatus(opts?: { toastIfMissing?: boolean }) {
+function settings(open: boolean) {
+  if (open) {
+    repo.value = repo.defaultValue;
+    token.value = savedToken;
+    repoLink("repo-github-link", repo.value);
+    el("connected").hidden = !savedRepo;
+  }
+  el("view-sync").hidden = el("logo").hidden = btn("tab-settings").hidden = open;
+  el("view-settings").hidden = btn("tab-sync").hidden = !open;
+  document.querySelector("h1")!.textContent = open ? "连接设置" : "发表记录同步";
+  el("byok-status").hidden = true;
+  mask(true);
+  window.scrollTo(0, 0);
+}
+btn("tab-settings").onclick = btn("connect").onclick = () => settings(true);
+btn("tab-sync").onclick = () => settings(false);
+btn("reveal").onclick = () => mask(token.type === "text");
+repo.oninput = token.oninput = () => {
+  repoLink("repo-github-link", repo.value.trim());
+  el("connected").hidden = !savedRepo || repo.value !== repo.defaultValue || token.value !== savedToken;
+  el("byok-status").hidden = true;
+};
+
+function configure(value: string, secret: string) {
+  savedRepo = secret && validRepo(value) ? value : "";
+  repo.value = repo.defaultValue = value;
+  token.value = savedToken = secret;
+  repoLink("repo-link", savedRepo);
+  repoLink("repo-github-link", value);
+  el("connected").hidden = btn("btn-clear").hidden = !savedRepo;
+  void refreshAccount(true);
+  render();
+}
+
+function settingsError(err: unknown) {
+  const message = el("byok-status");
+  message.textContent = err instanceof Error ? err.message : String(err);
+  message.hidden = false;
+}
+el<HTMLFormElement>("settings-form").onsubmit = async event => {
+  event.preventDefault();
+  if (busy || saving) return;
+  saving = true;
+  el("byok-status").hidden = true;
+  btn("btn-save").textContent = "正在验证…";
+  repo.disabled = token.disabled = btn("tab-sync").disabled = true;
+  render();
   try {
-    const ctx = await getMpContext();
-    if (ctx.activeIsMp) {
-      mpStatusEl.textContent = `当前前台页已是公众号后台（${MP_ORIGIN}）`;
-      mpStatusEl.className = "mp-status ok";
-      return ctx;
-    }
-    if (ctx.hasMp) {
-      mpStatusEl.textContent =
-        "已检测到公众号后台标签页；同步时会优先使用该页登录态（建议切到该标签）。";
-      mpStatusEl.className = "mp-status ok";
-      return ctx;
-    }
-    mpStatusEl.textContent = `未检测到 ${MP_ORIGIN}。请先打开并登录公众号后台，再同步。`;
-    mpStatusEl.className = "mp-status bad";
-    if (opts?.toastIfMissing) {
-      showToast(`请先打开并登录 ${MP_ORIGIN}`, "bad");
-    }
-    return ctx;
-  } catch {
-    mpStatusEl.textContent = `无法检查标签页，请确认已打开并登录 ${MP_ORIGIN}`;
-    mpStatusEl.className = "mp-status bad";
-    return { hasMp: false, activeIsMp: false, url: "" };
-  }
-}
-
-async function confirmMpBeforeSync(mode: "incremental" | "full") {
-  const ctx = await refreshMpStatus();
-  const pageLine = ctx.activeIsMp
-    ? "当前前台页已是公众号后台。"
-    : ctx.hasMp
-      ? "已找到公众号后台标签页（不一定是当前前台页）。"
-      : `尚未检测到 ${MP_ORIGIN} 标签页。`;
-  const ok = await askConfirm({
-    title: mode === "full" ? "开始全量刷新？" : "开始增量同步？",
-    body:
-      `${pageLine}\n\n` +
-      `请确认已在浏览器打开并登录 ${MP_ORIGIN}（公众号后台）。` +
-      (mode === "full"
-        ? "\n全量会重新翻完整发表记录，可能较慢。"
-        : "\n增量会按发表记录往前翻，遇到已同步内容可早停。"),
-    okText: mode === "full" ? "开始全量" : "开始同步",
-    danger: !ctx.hasMp,
-  });
-  return ok;
-}
-
-function appendLog(line: string) {
-  const t = new Date().toLocaleTimeString();
-  logEl.textContent += `[${t}] ${line}\n`;
-  logEl.scrollTop = logEl.scrollHeight;
-  persistSession();
-}
-
-function setBusy(busy: boolean) {
-  btnSync.disabled = busy;
-  btnFull.disabled = busy;
-  btnSync.textContent = busy ? "同步中…" : "增量同步";
-}
-
-function showView(name: "sync" | "settings") {
-  const isSync = name === "sync";
-  viewSync.hidden = !isSync;
-  viewSettings.hidden = isSync;
-  tabSync.classList.toggle("active", isSync);
-  tabSettings.classList.toggle("active", !isSync);
-}
-
-function showToast(message: string, kind: "ok" | "bad" | "" = "") {
-  toastEl.hidden = false;
-  toastEl.textContent = message;
-  toastEl.className = `toast${kind ? ` ${kind}` : ""}`;
-  window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    toastEl.hidden = true;
-  }, 3200);
-}
-
-function closeDialog(ok: boolean) {
-  dialogRoot.hidden = true;
-  const resolve = dialogResolver;
-  dialogResolver = null;
-  resolve?.(ok);
-}
-
-function askConfirm(options: {
-  title: string;
-  body: string;
-  okText?: string;
-  cancelText?: string;
-  danger?: boolean;
-}) {
-  dialogTitle.textContent = options.title;
-  dialogBody.textContent = options.body;
-  dialogOk.textContent = options.okText || "继续";
-  dialogCancel.textContent = options.cancelText || "取消";
-  dialogOk.className = options.danger ? "danger ghost" : "primary";
-  dialogRoot.hidden = false;
-  dialogOk.focus();
-  return new Promise<boolean>((resolve) => {
-    dialogResolver = resolve;
-  });
-}
-
-function showLinks(summary: SyncSummary) {
-  const { urls, account, paths } = summary;
-  lastSummary = summary;
-  linksEl.hidden = false;
-  linksEl.innerHTML = `
-    <div class="links-title">仓库文件（可点击）</div>
-    <div class="links-meta">${account.nickname} · 公众号ID=${account.alias || account.id}</div>
-    <a href="${urls.catalogJson}" target="_blank" rel="noreferrer">catalog.json</a>
-    <a href="${urls.catalogCsv}" target="_blank" rel="noreferrer">catalog.csv</a>
-    <a href="${urls.metaJson}" target="_blank" rel="noreferrer">meta.json</a>
-    <a href="${urls.accountDir}" target="_blank" rel="noreferrer">打开目录</a>
-    <div class="links-path">${paths.catalogPath}</div>
-  `;
-  persistSession();
-}
-
-function hydrateSession() {
-  const savedLog = localStorage.getItem(LOG_KEY) || "";
-  logEl.textContent = savedLog;
-  if (savedLog) logEl.scrollTop = logEl.scrollHeight;
-  const raw = localStorage.getItem(SUMMARY_KEY);
-  if (!raw) return;
-  try {
-    const summary = JSON.parse(raw) as SyncSummary;
-    if (summary?.urls?.catalogJson && summary?.account) {
-      showLinks(summary);
-    }
-  } catch {
-    localStorage.removeItem(SUMMARY_KEY);
-  }
-}
-
-async function onClearLog() {
-  const ok = await askConfirm({
-    title: "清空日志与链接？",
-    body: "会清除侧栏里上次同步的日志和仓库链接，不影响 GitHub 仓库数据。",
-    okText: "清空",
-    danger: true,
-  });
-  if (!ok) return;
-  clearSessionUi({ persist: true });
-  showToast("已清空日志与链接", "ok");
-}
-
-function parseOwnerRepo(raw: string) {
-  const value = String(raw || "").trim();
-  if (!/^[^/\s]+\/[^/\s]+$/.test(value)) return "";
-  return value;
-}
-
-function refreshRepoGithubLink() {
-  const repo = parseOwnerRepo(repoEl.value);
-  if (!repo) {
-    repoGithubLink.hidden = true;
-    repoGithubLink.removeAttribute("href");
-    return;
-  }
-  repoGithubLink.hidden = false;
-  repoGithubLink.href = `https://github.com/${repo}`;
-  repoGithubLink.title = `打开 ${repo}`;
-  repoGithubLink.setAttribute("aria-label", `在 GitHub 打开 ${repo}`);
-}
-
-async function hydrateByok() {
-  const localRepo = localStorage.getItem(REPO_KEY) || "";
-  const localToken = localStorage.getItem(TOKEN_KEY) || "";
-  const { repo, token } = await readByok();
-  repoEl.value = repo || localRepo;
-  tokenEl.value = token || localToken;
-  refreshRepoGithubLink();
-  if (repo && token) {
-    statusEl.textContent = `已保存：${repo} / ${maskToken(token)}`;
-    statusEl.className = "status ok";
-  } else {
-    statusEl.textContent = "未设置";
-    statusEl.className = "status";
-  }
-}
-
-async function onSave() {
-  btnSave.textContent = "保存中…";
-  btnSave.disabled = true;
-  try {
-    const saved = await saveByok({
-      repo: repoEl.value,
-      token: tokenEl.value,
-    });
-    statusEl.textContent = `已保存：${saved.repo} / ${maskToken(saved.token)}`;
-    statusEl.className = "status ok";
-    refreshRepoGithubLink();
-    appendLog("GitHub 配置已写入插件 localStorage");
-    showToast("GitHub 配置已保存", "ok");
+    const result = await saveByok({ repo: repo.value, token: token.value });
+    configure(result.repo, result.token);
+    settings(false);
+    toast("GitHub 仓库已连接");
   } catch (err) {
-    statusEl.textContent = err instanceof Error ? err.message : String(err);
-    statusEl.className = "status bad";
-    showToast(err instanceof Error ? err.message : String(err), "bad");
+    settingsError(err);
   } finally {
-    btnSave.textContent = "保存";
-    btnSave.disabled = false;
+    saving = false;
+    repo.disabled = token.disabled = btn("tab-sync").disabled = false;
+    btn("btn-save").textContent = "验证并保存";
+    render();
   }
-}
-
-async function onClear() {
-  const ok = await askConfirm({
-    title: "清除本机密钥？",
-    body: "将删除插件里保存的 GitHub 仓库与 Token，不影响远端仓库数据。",
-    okText: "清除",
-    danger: true,
-  });
-  if (!ok) return;
-  await clearByok();
-  repoEl.value = "";
-  tokenEl.value = "";
-  refreshRepoGithubLink();
-  statusEl.textContent = "未设置";
-  statusEl.className = "status";
-  appendLog("已清除 BYOK");
-  showToast("已清除本机密钥", "ok");
-}
-
-async function onSync(mode: "incremental" | "full") {
-  const { repo, token } = await readByok();
-  if (!repo || !token) {
-    showView("settings");
-    statusEl.textContent = "请先填写并保存 GitHub 仓库和 Token";
-    statusEl.className = "status bad";
-    showToast("请先在设置里保存 GitHub 配置", "bad");
-    return;
-  }
-
-  syncUiOwned = true;
-  setBusy(true);
-  beginNewSyncSession(mode);
+};
+btn("btn-clear").onclick = async () => {
+  if (!await confirmAction("清除本机配置？", "将移除本机保存的仓库地址和访问令牌。GitHub 仓库中的文件会保留。", "清除", true) || busy) return;
   try {
-    const res = (await browser.runtime.sendMessage({
-      type: "wpa:sync",
-      mode,
-    })) as
-      | { ok: true; summary: SyncSummary }
-      | { ok: false; error: string };
-    if (!res?.ok) throw new Error(("error" in res && res.error) || "同步失败");
-    const s = res.summary;
-    const doneLine =
-      `完成：${s.account?.nickname || s.account?.id}（${s.account?.alias || s.account?.id}）新增 ${s.added}，合计 ${s.total}` +
-      (s.stoppedEarly ? "（增量早停）" : "");
-    appendLog(doneLine);
-    showLinks(s);
-    showToast(
-      mode === "full"
-        ? `全量完成 · ${s.account.alias || s.account.id} · 合计 ${s.total}`
-        : `增量完成 · 新增 ${s.added} · 合计 ${s.total}`,
-      "ok",
-    );
+    await clearByok();
+    configure("", "");
+    mask(true);
+    el("byok-status").hidden = true;
+    toast("已清除本机配置");
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    appendLog(`失败：${msg}`);
-    showToast(msg, "bad");
-  } finally {
-    setBusy(false);
-    syncUiOwned = false;
+    settingsError(err);
   }
+};
+
+let shortcut = "";
+async function init() {
+  const before = revision;
+  const [config, stored, current, commands] = await Promise.all([
+    readByok(), browser.storage.local.get(RECORD_KEY),
+    browser.runtime.sendMessage({ type: "wpa:current" }).catch(() => null) as Promise<SyncRecord | null>,
+    browser.commands.getAll(),
+  ]);
+  shortcut = commands.find(c => c.name === "sync-publish-catalog")?.shortcut || "";
+  el("shortcut").querySelector("kbd")!.textContent = shortcut.replaceAll("+", " + ");
+  configure(config.repo, config.token);
+  const saved = stored[RECORD_KEY] as SyncRecord | undefined;
+  const legacy = localStorage.getItem("wpa-last-summary");
+  const legacyLog = localStorage.getItem("wpa-last-log");
+  let previous = saved;
+  if (!saved && (legacy || legacyLog)) {
+    previous = { mode: "incremental", log: legacyLog ?? "" };
+    try {
+      const old: SyncSummary = JSON.parse(legacy ?? "null");
+      if (old?.account && old.urls?.catalogJson && old.repo && Number.isFinite(old.total)) {
+        const { id, alias, nickname, raw_id, source } = old.account;
+        previous.summary = { ...old, account: { id, alias, nickname, raw_id, source }, updated: old.updated ?? 0 };
+        previous.mode = old.mode === "full" ? "full" : "incremental";
+      }
+    } catch { /* 保留可读日志 */ }
+    if (before === revision) await browser.storage.local.set({ [RECORD_KEY]: previous });
+  }
+  localStorage.removeItem("wpa-last-summary");
+  localStorage.removeItem("wpa-last-log");
+  if (revision === before) displayRecord(current ?? previous, !!current);
 }
-
-dialogCancel.addEventListener("click", () => closeDialog(false));
-dialogOk.addEventListener("click", () => closeDialog(true));
-dialogRoot.addEventListener("click", (e) => {
-  const t = e.target as HTMLElement | null;
-  if (t?.hasAttribute("data-dialog-dismiss")) closeDialog(false);
-});
-document.addEventListener("keydown", (e) => {
-  if (dialogRoot.hidden) return;
-  if (e.key === "Escape") {
-    e.preventDefault();
-    closeDialog(false);
-  }
-});
-
-browser.runtime.onMessage.addListener((msg) => {
-  if (!msg || typeof msg !== "object") return;
-  const m = msg as {
-    type?: string;
-    mode?: string;
-    message?: string;
-    summary?: SyncSummary;
-  };
-  if (m.type === "wpa:start") {
-    // 侧栏自己发起的同步已 beginNewSyncSession；快捷键触发时在这里替换旧日志
-    if (!syncUiOwned) {
-      beginNewSyncSession(m.mode === "full" ? "full" : "incremental");
-      setBusy(true);
-    }
-    return;
-  }
-  if (m.type === "wpa:progress" && m.message) appendLog(m.message);
-  // 侧栏按钮路径由 onSync 负责收尾；快捷键路径靠消息更新 UI
-  if (syncUiOwned) return;
-  if (m.type === "wpa:error" && m.message) {
-    appendLog(`失败：${m.message}`);
-    showToast(m.message, "bad");
-    setBusy(false);
-  }
-  if (m.type === "wpa:done" && m.summary) {
-    showLinks(m.summary);
-    showToast(
-      `同步完成 · 新增 ${m.summary.added} · 合计 ${m.summary.total}`,
-      "ok",
-    );
-    setBusy(false);
-  }
-});
-
-tabSync.addEventListener("click", () => showView("sync"));
-tabSettings.addEventListener("click", () => showView("settings"));
-btnSave.addEventListener("click", onSave);
-btnClear.addEventListener("click", onClear);
-btnClearLog.addEventListener("click", onClearLog);
-repoEl.addEventListener("input", refreshRepoGithubLink);
-repoEl.addEventListener("change", refreshRepoGithubLink);
-btnSync.addEventListener("click", async () => {
-  if (!(await confirmMpBeforeSync("incremental"))) return;
-  onSync("incremental");
-});
-btnFull.addEventListener("click", async () => {
-  if (!(await confirmMpBeforeSync("full"))) return;
-  onSync("full");
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshMpStatus();
-});
-window.addEventListener("focus", () => {
-  refreshMpStatus();
-});
-
-hydrateByok();
-hydrateSession();
-showView("sync");
-refreshMpStatus({ toastIfMissing: true });
+void init();

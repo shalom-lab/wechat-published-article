@@ -1,5 +1,12 @@
 import { defineConfig } from "wxt";
 
+const icons = {
+  16: "icon/16.png",
+  32: "icon/32.png",
+  48: "icon/48.png",
+  128: "icon/128.png",
+};
+
 export default defineConfig({
   manifest: {
     name: "WeChat Published Articles",
@@ -16,18 +23,10 @@ export default defineConfig({
       "https://mp.weixin.qq.com/*",
       "https://api.github.com/*",
     ],
-    icons: {
-      16: "icon/16.png",
-      48: "icon/48.png",
-      128: "icon/128.png",
-    },
+    icons,
     action: {
       default_title: "同步发表记录",
-      default_icon: {
-        16: "icon/16.png",
-        48: "icon/48.png",
-        128: "icon/128.png",
-      },
+      default_icon: icons,
     },
     commands: {
       "sync-publish-catalog": {

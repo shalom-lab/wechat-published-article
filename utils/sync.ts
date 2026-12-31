@@ -1,13 +1,14 @@
-import { readByok } from "./byok";
+import { readByok } from "./byok.ts";
 import {
   accountDir,
-  getFile,
-  getJsonFile,
-  putJsonFile,
-  putTextFile,
-  upsertIndexAccount,
-} from "./github";
-import { assertSameAccount, mergeCatalog, type Catalog } from "./merge";
+  blobOid,
+  cacheCatalog,
+  commitFiles,
+  initializeRepo,
+  readCatalog,
+  readSnapshot,
+} from "./github.ts";
+import { assertSameAccount, mergeCatalog, sameFields } from "./merge.ts";
 import {
   DETECT_ACCOUNT_SOURCE,
   SCRAPE_SOURCE,
@@ -15,9 +16,9 @@ import {
   toCsv,
   type AccountInfo,
   type ScrapeResult,
-} from "./scrape";
+} from "./scrape.ts";
 
-async function findMpTab() {
+export async function findMpTab() {
   const [focused] = await browser.tabs.query({
     active: true,
     currentWindow: true,
@@ -30,38 +31,14 @@ async function findMpTab() {
   return tabs[0] || null;
 }
 
-function waitTabComplete(tabId: number, timeoutMs = 20000) {
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      browser.tabs.onUpdated.removeListener(onUpdated);
-      reject(new Error("页面加载超时"));
-    }, timeoutMs);
-    function onUpdated(id: number, info: { status?: string }) {
-      if (id === tabId && info.status === "complete") {
-        clearTimeout(timer);
-        browser.tabs.onUpdated.removeListener(onUpdated);
-        resolve();
-      }
-    }
-    browser.tabs.onUpdated.addListener(onUpdated);
-    browser.tabs.get(tabId).then((t) => {
-      if (t.status === "complete") {
-        clearTimeout(timer);
-        browser.tabs.onUpdated.removeListener(onUpdated);
-        resolve();
-      }
-    });
-  });
-}
-
 function extractTokenFromTab(tab: { url?: string }) {
   const m = String(tab.url || "").match(/[?&]token=([^&]+)/);
-  return m ? decodeURIComponent(m[1]) : "";
+  return m ? decodeURIComponent(m[1]!) : "";
 }
 
-async function detectAccount(tabId: number): Promise<AccountInfo> {
+export async function detectAccount(tabId: number, retries = 3): Promise<AccountInfo> {
   let lastError = "无法识别当前公众号";
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const [injected] = await browser.scripting.executeScript({
         target: { tabId },
@@ -79,25 +56,10 @@ async function detectAccount(tabId: number): Promise<AccountInfo> {
       return result;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
-      await new Promise((r) => setTimeout(r, 400 * attempt));
+      if (attempt < retries) await new Promise((r) => setTimeout(r, 400 * attempt));
     }
   }
   throw new Error(`${lastError}。请确认已登录后台后重试。`);
-}
-
-async function ensurePublishListTab(
-  tab: { id?: number; url?: string },
-  token: string,
-) {
-  if (!tab?.id) throw new Error("标签页无效");
-  const url = tab.url || "";
-  if (/appmsgpublish/i.test(url) && /token=/i.test(url)) return tab;
-
-  const target =
-    `https://mp.weixin.qq.com/cgi-bin/appmsgpublish?sub=list&begin=0&count=10&token=${encodeURIComponent(token)}&lang=zh_CN`;
-  await browser.tabs.update(tab.id, { url: target });
-  await waitTabComplete(tab.id);
-  return browser.tabs.get(tab.id);
 }
 
 async function runInPage(
@@ -112,17 +74,24 @@ async function runInPage(
       const fn = (0, eval)(`(${code})`) as (
         o: Record<string, unknown>,
       ) => Promise<ScrapeResult>;
-      return await fn(opts);
+      try {
+        return await fn(opts);
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : "读取发表记录失败，请重试" };
+      }
     },
     args: [source, args],
   });
-  return injected?.result as ScrapeResult;
+  const result = injected?.result as ScrapeResult | { error: string } | undefined;
+  if (result && "error" in result) throw new Error(result.error);
+  return result;
 }
 
 export type SyncSummary = {
   ok: true;
   mode: string;
-  account: AccountInfo;
+  account: Omit<AccountInfo, "token" | "href">;
+  committed: boolean;
   added: number;
   updated: number;
   total: number;
@@ -138,14 +107,14 @@ export type SyncSummary = {
   repo: string;
 };
 
-function githubBlobUrl(repo: string, path: string, branch = "main") {
+function githubBlobUrl(repo: string, path: string, branch: string) {
   return `https://github.com/${repo}/blob/${branch}/${path
     .split("/")
     .map(encodeURIComponent)
     .join("/")}`;
 }
 
-function githubTreeUrl(repo: string, path: string, branch = "main") {
+function githubTreeUrl(repo: string, path: string, branch: string) {
   return `https://github.com/${repo}/tree/${branch}/${path
     .split("/")
     .map(encodeURIComponent)
@@ -154,6 +123,7 @@ function githubTreeUrl(repo: string, path: string, branch = "main") {
 
 export async function syncPublishCatalog(options: {
   mode?: "incremental" | "full";
+  expectedAccount?: string;
   onProgress?: (msg: string) => void;
 } = {}): Promise<SyncSummary> {
   const mode = options.mode === "full" ? "full" : "incremental";
@@ -165,11 +135,14 @@ export async function syncPublishCatalog(options: {
   }
 
   log("查找公众号后台标签页…");
-  let tab = await findMpTab();
+  const tab = await findMpTab();
   if (!tab?.id) throw new Error("请先打开并登录 https://mp.weixin.qq.com");
 
   log("从设置页读取「公众号ID + 名称」…");
   const account = await detectAccount(tab.id);
+  if (options.expectedAccount && account.id !== options.expectedAccount) {
+    throw new Error("公众号已切换，请核对账号后重新同步");
+  }
   log(
     `当前账号：${account.nickname} · 公众号ID=${account.alias}` +
       (account.raw_id ? ` · 原始ID=${account.raw_id}` : "") +
@@ -181,18 +154,16 @@ export async function syncPublishCatalog(options: {
     throw new Error("缺少后台 token，请打开任意带 token 的公众号后台页");
   }
 
-  log("准备发表记录页…");
-  tab = await ensurePublishListTab(tab, mpToken);
-  if (!tab.id) throw new Error("标签页无效");
-
   const dir = accountDir(account.id);
   const catalogPath = `${dir}/catalog.json`;
   const csvPath = `${dir}/catalog.csv`;
   const metaPath = `${dir}/meta.json`;
 
-  log(`读取仓库已有目录：${catalogPath}`);
-  const existingFile = await getJsonFile<Catalog>(repo, ghToken, catalogPath);
-  const existing = existingFile.data;
+  log(`核对仓库目录：${catalogPath}`);
+  let snapshot = await readSnapshot(repo, ghToken, dir);
+  const existing = snapshot?.catalog
+    ? await readCatalog(repo, ghToken, catalogPath, snapshot.oid, snapshot.catalog.oid)
+    : null;
   assertSameAccount(existing, account);
 
   const knownKeys =
@@ -211,37 +182,18 @@ export async function syncPublishCatalog(options: {
     token: mpToken,
   });
   if (!scraped || !Array.isArray(scraped.articles)) {
-    throw new Error("抓取结果为空，请确认发表记录页已打开后重试");
+    throw new Error("未能读取发表记录，请刷新公众号后台后重试");
   }
 
-  log("合并并写回 GitHub…");
   const { catalog, added, updated } = mergeCatalog(existing, scraped, account);
-
-  await putJsonFile(
-    repo,
-    ghToken,
-    catalogPath,
-    catalog,
-    `chore(wpa): sync ${account.alias} (+${added})`,
-    existingFile.sha,
-  );
-
-  const csvMeta = await getFile(repo, ghToken, csvPath);
-  await putTextFile(
-    repo,
-    ghToken,
-    csvPath,
-    toCsv(catalog.articles),
-    `chore(wpa): csv ${account.alias}`,
-    csvMeta.sha,
-  );
-
-  const metaFile = await getJsonFile(repo, ghToken, metaPath);
+  if (!snapshot) {
+    await initializeRepo(repo, ghToken);
+    snapshot = await readSnapshot(repo, ghToken, dir);
+    if (!snapshot || snapshot.catalog) throw new Error("仓库初始化后状态已变，请重新同步");
+  }
+  const { branch, index } = snapshot;
   const meta = {
-    id: account.id,
-    alias: account.alias,
-    nickname: account.nickname,
-    raw_id: account.raw_id,
+    ...catalog.account,
     identity_source: account.source,
     updatedAt: catalog.updated_at,
     article_count: catalog.article_count,
@@ -249,34 +201,53 @@ export async function syncPublishCatalog(options: {
     deleted_count: catalog.deleted_count,
     last_scrape: catalog.scrape,
   };
-  await putJsonFile(
-    repo,
-    ghToken,
-    metaPath,
-    meta,
-    `chore(wpa): meta ${account.alias}`,
-    metaFile.sha,
-  );
-
-  await upsertIndexAccount(repo, ghToken, {
+  const previous = index.accounts.find(row => row.id === account.id);
+  const entry = {
+    ...previous,
     id: account.id,
     nickname: account.nickname,
-    fakeid: account.raw_id,
+    fakeid: catalog.account.raw_id,
     updatedAt: catalog.updated_at,
     article_count: catalog.article_count,
-  });
+  };
+
+  const files: Record<string, string> = {};
+  if (catalog !== existing) files[catalogPath] = jsonText(catalog);
+
+  // 即使文章未变，也检查并修复上次中断留下的副本和索引。
+  const csv = toCsv(catalog.articles);
+  const metaJson = jsonText(meta);
+  const [csvOid, metaOid] = await Promise.all([blobOid(csv), blobOid(metaJson)]);
+  if (snapshot.csv?.oid !== csvOid) files[csvPath] = csv;
+  if (snapshot.meta?.oid !== metaOid) files[metaPath] = metaJson;
+  if (!previous || !sameFields(previous, entry)) {
+    const accounts = index.accounts.filter(row => row.id !== account.id);
+    accounts.push(entry);
+    accounts.sort((a, b) => (a.nickname || a.id).localeCompare(b.nickname || b.id, "zh"));
+    files["index.json"] = jsonText({ ...index, updatedAt: new Date().toISOString(), accounts });
+  }
+
+  const committed = Object.keys(files).length > 0;
+  if (committed) {
+    log(`正在提交 ${Object.keys(files).length} 个文件…`);
+    await commitFiles(repo, ghToken, branch, snapshot.oid,
+      `chore(wpa): sync ${account.alias} (+${added}, ~${updated})`, files);
+    const json = files[catalogPath];
+    if (json) await cacheCatalog(await blobOid(json), json);
+  }
 
   const urls = {
-    catalogJson: githubBlobUrl(repo, catalogPath),
-    catalogCsv: githubBlobUrl(repo, csvPath),
-    metaJson: githubBlobUrl(repo, metaPath),
-    accountDir: githubTreeUrl(repo, dir),
+    catalogJson: githubBlobUrl(repo, catalogPath, branch),
+    catalogCsv: githubBlobUrl(repo, csvPath, branch),
+    metaJson: githubBlobUrl(repo, metaPath, branch),
+    accountDir: githubTreeUrl(repo, dir, branch),
   };
 
   const summary: SyncSummary = {
     ok: true,
     mode,
-    account,
+    account: { ...catalog.account, source: account.source },
+    committed,
     added,
     updated,
     total: catalog.article_count,
@@ -287,8 +258,12 @@ export async function syncPublishCatalog(options: {
     repo,
   };
   log(
-    `完成：${account.nickname}（${account.alias}）新增 ${added}，合计 ${catalog.article_count}` +
-      (scraped.stoppedEarly ? "（增量早停）" : ""),
+    (committed ? `已提交：新增 ${added}，更新 ${updated}` : "目录已是最新，未提交") +
+      `，合计 ${catalog.article_count} 篇（检查 ${scraped.pages} 页）`,
   );
   return summary;
+}
+
+function jsonText(data: unknown) {
+  return JSON.stringify(data, null, 2) + "\n";
 }

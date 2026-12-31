@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="WeChat Published Articles">
-  <rect x="64" y="64" width="896" height="896" rx="192" fill="#07C160"/>
-  <path fill="#FFFFFF" fill-rule="evenodd" d="M312 200h400v624H312V200zm80 80v101h240V280H392zm0 181v101h240V461H392zm0 181v101h240V642H392z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="目">
+  <defs>
+    <linearGradient id="jade" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#09B875"/>
+      <stop offset="1" stop-color="#008453"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#jade)"/>
+  <path fill="#fff" fill-rule="evenodd" d="
+    M320 208H704Q752 208 752 256V784Q752 824 712 824H704Q664 824 664 784
+    H360Q360 824 320 824H312Q272 824 272 784V256Q272 208 320 208Z
+    M360 280H664V376H360Z
+    M360 448H664V544H360Z
+    M360 616H664V712H360Z"/>
 </svg>

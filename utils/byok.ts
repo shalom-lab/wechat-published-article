@@ -45,10 +45,11 @@ export async function saveByok(input: ByokConfig): Promise<ByokConfig> {
   if (!next.repo || !next.token) {
     throw new Error("请填写 GitHub 仓库（owner/name）和 Token");
   }
-  if (!/^[^/\s]+\/[^/\s]+$/.test(next.repo)) {
+  if (!validRepo(next.repo)) {
     throw new Error("仓库格式应为 owner/name");
   }
   const res = await fetch(`https://api.github.com/repos/${next.repo}`, {
+    signal: AbortSignal.timeout(20000),
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${next.token}`,
@@ -79,9 +80,6 @@ export async function clearByok(): Promise<void> {
   await browser.storage.local.remove([REPO_KEY, TOKEN_KEY]);
 }
 
-export function maskToken(token: string): string {
-  const t = String(token || "");
-  if (!t) return "";
-  if (t.length <= 8) return "********";
-  return `${t.slice(0, 4)}…${t.slice(-4)}`;
+export function validRepo(value: string) {
+  return /^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(value) && !/\/\.{1,2}$/.test(value);
 }

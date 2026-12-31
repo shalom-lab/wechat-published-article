@@ -253,7 +253,11 @@ export const SCRAPE_SOURCE = `async (opts = {}) => {
     return "id:" + (a && a.msgid != null ? a.msgid : "") + ":" + (a && a.itemidx != null ? a.itemidx : "") + ":" + (a && a.title ? a.title : "");
   }
 
-  let token = new URLSearchParams(location.search).get("token") || (opts.token || "");
+  const currentToken = new URLSearchParams(location.search).get("token");
+  if (location.origin !== "https://mp.weixin.qq.com" || (currentToken && opts.token && currentToken !== opts.token)) {
+    throw new Error("后台账号或页面已切换，请重新同步");
+  }
+  let token = currentToken || opts.token || "";
   if (!token) {
     const a = document.querySelector('a[href*="token="]');
     if (a) token = new URL(a.href, location.origin).searchParams.get("token");
@@ -267,7 +271,11 @@ export const SCRAPE_SOURCE = `async (opts = {}) => {
     const url = "https://mp.weixin.qq.com/cgi-bin/appmsgpublish?sub=list&begin=" + begin
       + "&count=" + count + "&token=" + encodeURIComponent(token) + "&lang=zh_CN";
     const res = await fetch(url, { credentials: "include" });
-    if (!res.ok) throw new Error("HTTP " + res.status + " at begin=" + begin);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) throw new Error("请重新登录公众号后台，并确认有发表记录权限。");
+      if (res.status === 429) throw new Error("请求过于频繁，请稍后再同步。");
+      throw new Error("暂时无法读取发表记录，请稍后重试。");
+    }
     const html = await res.text();
     if (!html.includes("publish_page")) throw new Error("登录态失效或无发表记录权限");
     const page = extractPublishPage(html);
@@ -278,7 +286,10 @@ export const SCRAPE_SOURCE = `async (opts = {}) => {
         masssend_count: page.masssend_count,
       };
     }
-    const list = page.publish_list || [];
+    const list = page.publish_list;
+    if (!Array.isArray(list) || (!list.length && begin < page.total_count)) {
+      throw new Error("发表记录返回不完整，请重新同步");
+    }
     if (!list.length) break;
 
     let newOnPage = 0;
